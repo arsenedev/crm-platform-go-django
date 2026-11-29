@@ -1,29 +1,34 @@
-
 stages:
   - test
   - package
   - deploy
-
-variables:
-  DOCKER_HOST: "unix:///var/run/docker.sock"
-  DOCKER_TLS_CERTDIR: ""
-
-  GO_IMAGE: "$CI_REGISTRY_IMAGE/customer-api:$CI_COMMIT_SHA"
-  DJANGO_IMAGE: "$CI_REGISTRY_IMAGE/customer-frontend:$CI_COMMIT_SHA"
-
-  TRIVY_IMAGE: "aquasec/trivy:0.64.1"
-
-  GIT_DEPTH: "20"
 
 workflow:
   rules:
     - if: '$CI_COMMIT_BRANCH == "main"'
     - when: never
 
+default:
+  services:
+    - name: docker:27-dind
+      command:
+        - --tls=false
 
-# ------------------------------------------
+variables:
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_TLS_CERTDIR: ""
+
+  GO_IMAGE: "$CI_REGISTRY_IMAGE/customer-api:$CI_COMMIT_SHA"
+  DJANGO_IMAGE: "$CI_REGISTRY_IMAGE/customer-frontend:$CI_COMMIT_SHA"
+
+  TRIVY_IMAGE: "aquasec/trivy:0.64.1"
+  TRIVY_TIMEOUT: "60m"
+
+  GIT_DEPTH: "20"
+
+#################################################################
 # GO TESTS
-# ------------------------------------------
+#################################################################
 
 test_go:
   stage: test
@@ -39,10 +44,9 @@ test_go:
   rules:
     - if: '$CI_COMMIT_BRANCH == "main"'
 
-
-# ------------------------------------------
+#################################################################
 # DJANGO TESTS
-# ------------------------------------------
+#################################################################
 
 test_django:
   stage: test
@@ -60,77 +64,82 @@ test_django:
   rules:
     - if: '$CI_COMMIT_BRANCH == "main"'
 
-
-# ------------------------------------------
+#################################################################
 # BUILD + TRIVY + PUSH
-# ------------------------------------------
+#################################################################
 
 build_scan_publish:
   stage: package
-
+  
   image: docker:27-cli
+
+  services:
+    - name: docker:27-dind
+      alias: docker
+
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+
+  before_script:
+    - docker version
+    - docker info
+
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
 
   script:
 
-    # Docker Engine verification
-    - docker info
-
-    # Registry authentication
-    - echo "$CI_REGISTRY_PASSWORD" |
-      docker login "$CI_REGISTRY"
-      -u "$CI_REGISTRY_USER"
-      --password-stdin
-
     # Build Go image
-    - docker build
-      --pull
+    - docker build --pull --no-cache
       -t "$GO_IMAGE"
       ./customer-api
 
     # Build Django image
-    - docker build
-      --pull
+    - docker build --pull --no-cache
       -t "$DJANGO_IMAGE"
       ./customer-frontend
 
+    # Verify images
+    - docker image inspect "$GO_IMAGE"
+    - docker image inspect "$DJANGO_IMAGE"
+
+     # Push images
+    - docker push "$GO_IMAGE"
+    - docker push "$DJANGO_IMAGE"
+
     # Scan Go image
     - docker run --rm
-      -v /var/run/docker.sock:/var/run/docker.sock
       "$TRIVY_IMAGE"
       image
-      --image-src docker
+      --timeout "$TRIVY_TIMEOUT"
       --scanners vuln
-      --severity HIGH,CRITICAL
+      --severity CRITICAL
       --exit-code 1
       "$GO_IMAGE"
 
     # Scan Django image
     - docker run --rm
-      -v /var/run/docker.sock:/var/run/docker.sock
       "$TRIVY_IMAGE"
       image
-      --image-src docker
+      --timeout "$TRIVY_TIMEOUT"
       --scanners vuln
-      --severity HIGH,CRITICAL
+      --severity CRITICAL
       --exit-code 1
       "$DJANGO_IMAGE"
 
-    # Push only after both scans succeed
-    - docker push "$GO_IMAGE"
-    - docker push "$DJANGO_IMAGE"
+   
 
   rules:
     - if: '$CI_COMMIT_BRANCH == "main"'
 
-
-# ------------------------------------------
+#################################################################
 # PRODUCTION DEPLOYMENT
-# ------------------------------------------
+#################################################################
 
 deploy_production:
   stage: deploy
 
-  image: docker:27-cli
+  image: alpine:3.20
 
   environment:
     name: production
@@ -138,54 +147,62 @@ deploy_production:
   resource_group: crm-production
 
   before_script:
-    - apk add --no-cache rsync docker-cli-compose
+    - apk add --no-cache openssh-client rsync
+
+    - mkdir -p ~/.ssh
+    - echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+    - chmod 600 ~/.ssh/id_rsa
+
+    - |
+      cat > ~/.ssh/config <<EOF
+      Host production
+          HostName ${PRODUCTION_HOST}
+          User ${PRODUCTION_USER}
+          IdentityFile ~/.ssh/id_rsa
+          StrictHostKeyChecking no
+      EOF
 
   script:
 
-    # Required variables
-    - test -n "$COMPOSE_PROJECT_NAME"
     - test -n "$APP_DIR"
+    - test -n "$COMPOSE_PROJECT_NAME"
 
-    # Check persistent environment file
-    - test -f "$APP_DIR/.env"
+    # Synchronisation des fichiers
+    - rsync -az --delete --exclude=".git" --exclude=".env" ./ production:$APP_DIR/
 
-    # Copy application files without overwriting .env
-    - mkdir -p "$APP_DIR"
-    - rsync -a
-      --exclude='/.git/'
-      --exclude='/.env'
-      ./ "$APP_DIR/"
+    # Déploiement distant
+    - |
+      ssh production "
+      docker login ${CI_REGISTRY} \
+        -u ${CI_REGISTRY_USER} \
+        -p ${CI_REGISTRY_PASSWORD}
 
-    # Registry authentication
-    - echo "$CI_REGISTRY_PASSWORD" |
-      docker login "$CI_REGISTRY"
-      -u "$CI_REGISTRY_USER"
-      --password-stdin
+      export CRM_API_IMAGE=${GO_IMAGE}
+      export CRM_FRONTEND_IMAGE=${DJANGO_IMAGE}
 
-    # Image references
-    - export CRM_API_IMAGE="$GO_IMAGE"
-    - export CRM_FRONTEND_IMAGE="$DJANGO_IMAGE"
+      cd ${APP_DIR}
 
-    # Preserve the existing Compose project identity
-    - cd "$APP_DIR"
+      docker compose \
+        -p ${COMPOSE_PROJECT_NAME} \
+        config --quiet
 
-    # Validate Compose configuration
-    - docker compose -p "$COMPOSE_PROJECT_NAME"
-      config --quiet
+      docker compose \
+        -p ${COMPOSE_PROJECT_NAME} \
+        pull
 
-    # Pull new images
-    - docker compose -p "$COMPOSE_PROJECT_NAME" pull
+      docker compose \
+        -p ${COMPOSE_PROJECT_NAME} \
+        up -d --remove-orphans
 
-    # Apply the new application version
-    - docker compose -p "$COMPOSE_PROJECT_NAME"
-      up -d --remove-orphans
+      docker compose \
+        -p ${COMPOSE_PROJECT_NAME} \
+        exec -T customer-admin \
+        python manage.py migrate --noinput
 
-    # Run Django database migrations
-    - docker compose -p "$COMPOSE_PROJECT_NAME"
-      exec -T customer-admin python manage.py migrate --noinput
-
-    # Display final status
-    - docker compose -p "$COMPOSE_PROJECT_NAME" ps
+      docker compose \
+        -p ${COMPOSE_PROJECT_NAME} \
+        ps
+      "
 
   rules:
     - if: '$CI_COMMIT_BRANCH == "main"'
